@@ -1,0 +1,7 @@
+numpy
+pandas
+pydantic
+matplotlib
+openai
+python-dotenv
+pytest
