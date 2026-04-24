@@ -90,6 +90,8 @@ cp .env.example .env
 DEEPSEEK_API_KEY=...
 ```
 
+若日志出现 `LLM call failed, retrying: missing fields`，请升级到最新代码。当前版本会对不完整 JSON 自动补齐缺失字段并回退到启发式默认值，避免因字段缺失导致连续重试失败。
+
 ## 13. 运行示例
 无 LLM：
 ```bash

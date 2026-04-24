@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -37,39 +38,8 @@ class DeepSeekClient:
         self.api_key = self.api_key or os.getenv("DEEPSEEK_API_KEY")
         self.client = OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=self.timeout) if self.api_key else None
 
-    def build_prompt(self, agent: YouthAgent, context: dict[str, Any]) -> str:
-        return (
-            "你是社会模拟中的青年个体主观评估器。不要直接决定是否结婚/生育，只输出主观评价。仅返回JSON对象。\n"
-            f"画像: sex={agent.sex.value}, age={context['age']:.1f}, edu={agent.education.value}, income={agent.income:.0f}, ai_exposure={agent.ai_exposure:.2f}, relation={agent.relationship_status.value}, children={agent.num_children}.\n"
-            f"机制: employment_stability_pressure={agent.employment_stability_pressure:.2f}, career_expectation_uncertainty={agent.career_expectation_uncertainty:.2f}, relationship_time_compression={agent.relationship_time_compression:.2f}.\n"
-            "返回schema字段，数值都在0到1。"
-        )
-
-    def parse_response(self, content: str) -> dict[str, Any]:
-        data = json.loads(content)
-        required = {
-            "belief_adjustments",
-            "marriage_value_score",
-            "fertility_value_score",
-            "marry_willingness",
-            "birth_willingness",
-            "fertility_intention",
-            "suggested_intention",
-            "confidence",
-            "reason",
-        }
-        if not required.issubset(data.keys()):
-            raise ValueError("missing fields")
-        if data["suggested_intention"] not in INTENTIONS:
-            raise ValueError("invalid intention")
-        for k in ["marriage_value_score", "fertility_value_score", "marry_willingness", "birth_willingness", "fertility_intention", "confidence"]:
-            data[k] = clamp01(data[k])
-        for bk, bv in data["belief_adjustments"].items():
-            data["belief_adjustments"][bk] = clamp01(bv)
-        return data
-
-    def fallback_decision(self, agent: YouthAgent) -> dict[str, Any]:
-        self.fallback_count += 1
+    def _fallback_payload(self, agent: YouthAgent) -> dict[str, Any]:
+        """Build heuristic payload without mutating counters."""
         return {
             "belief_adjustments": {
                 "employment_security": clamp01(1 - agent.employment_stability_pressure),
@@ -89,6 +59,70 @@ class DeepSeekClient:
             "confidence": 0.55,
             "reason": "fallback rule used",
         }
+
+    def build_prompt(self, agent: YouthAgent, context: dict[str, Any]) -> str:
+        return (
+            "你是社会模拟中的青年个体主观评估器。不要直接决定是否结婚/生育，只输出主观评价。\n"
+            "你必须返回严格JSON，且包含全部字段：belief_adjustments, marriage_value_score, fertility_value_score, "
+            "marry_willingness, birth_willingness, fertility_intention, suggested_intention, confidence, reason。\n"
+            "belief_adjustments 必须包含：employment_security, career_predictability, time_availability, "
+            "marriage_affordability, childbearing_affordability, career_entry_confidence, long_term_life_planning_confidence。\n"
+            f"画像: sex={agent.sex.value}, age={context['age']:.1f}, edu={agent.education.value}, income={agent.income:.0f}, ai_exposure={agent.ai_exposure:.2f}, relation={agent.relationship_status.value}, children={agent.num_children}.\n"
+            f"机制: employment_stability_pressure={agent.employment_stability_pressure:.2f}, career_expectation_uncertainty={agent.career_expectation_uncertainty:.2f}, relationship_time_compression={agent.relationship_time_compression:.2f}.\n"
+            "所有数值必须在0到1；不要输出markdown、不要输出解释文本、不要省略字段。"
+        )
+
+    def _extract_json_object(self, content: str) -> dict[str, Any]:
+        """Extract a JSON object even when model wraps it in extra text."""
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            match = re.search(r"\{.*\}", content, flags=re.DOTALL)
+            if not match:
+                raise ValueError("invalid json") from None
+            return json.loads(match.group(0))
+
+    def _normalize_decision(self, data: dict[str, Any], agent: YouthAgent) -> dict[str, Any]:
+        """Normalize potentially incomplete LLM output into full schema."""
+        fallback = self._fallback_payload(agent)
+        belief_defaults = fallback["belief_adjustments"].copy()
+        belief_updates = data.get("belief_adjustments")
+        if isinstance(belief_updates, dict):
+            for k in belief_defaults:
+                if k in belief_updates:
+                    belief_defaults[k] = clamp01(float(belief_updates[k]))
+
+        suggested_intention = data.get("suggested_intention", fallback["suggested_intention"])
+        if suggested_intention not in INTENTIONS:
+            suggested_intention = fallback["suggested_intention"]
+
+        def _num(name: str, default: float) -> float:
+            value = data.get(name, default)
+            try:
+                return clamp01(float(value))
+            except (TypeError, ValueError):
+                return default
+
+        return {
+            "belief_adjustments": belief_defaults,
+            "marriage_value_score": _num("marriage_value_score", fallback["marriage_value_score"]),
+            "fertility_value_score": _num("fertility_value_score", fallback["fertility_value_score"]),
+            "marry_willingness": _num("marry_willingness", fallback["marry_willingness"]),
+            "birth_willingness": _num("birth_willingness", fallback["birth_willingness"]),
+            "fertility_intention": _num("fertility_intention", fallback["fertility_intention"]),
+            "suggested_intention": suggested_intention,
+            "confidence": _num("confidence", fallback["confidence"]),
+            "reason": str(data.get("reason", fallback["reason"])),
+        }
+
+    def parse_response(self, content: str, agent: YouthAgent) -> dict[str, Any]:
+        """Parse and normalize LLM response to required schema."""
+        data = self._extract_json_object(content)
+        return self._normalize_decision(data, agent)
+
+    def fallback_decision(self, agent: YouthAgent) -> dict[str, Any]:
+        self.fallback_count += 1
+        return self._fallback_payload(agent)
 
     def call(self, agent: YouthAgent, context: dict[str, Any], tick: int) -> dict[str, Any]:
         key_payload = {"a": agent.id, "tbin": tick // max(1, self.refresh_interval), "i": agent.current_intention, "m1": round(agent.employment_stability_pressure, 2), "m2": round(agent.career_expectation_uncertainty, 2), "m3": round(agent.relationship_time_compression, 2)}
@@ -111,7 +145,7 @@ class DeepSeekClient:
                     response_format={"type": "json_object"},
                 )
                 content = response.choices[0].message.content or "{}"
-                parsed = self.parse_response(content)
+                parsed = self.parse_response(content, agent)
                 self.success_count += 1
                 self.cache[cache_key] = (tick, parsed)
                 return parsed
