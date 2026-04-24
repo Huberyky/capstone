@@ -1,0 +1,3 @@
+year,age,sex,education,occupation,income_mean,income_sd,unemployment_rate,temporary_contract_share,job_tenure_mean,weekly_work_hours,overtime_share,remote_work_share,platform_management_intensity,monitoring_intensity
+2020,25,female,mid,service,42000,12000,0.09,0.22,3.0,41,0.15,0.25,0.30,0.40
+2020,25,male,mid,tech,56000,15000,0.06,0.18,3.5,44,0.28,0.60,0.25,0.50

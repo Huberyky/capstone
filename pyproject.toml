@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "abm-bdi-llm-marriage"
+version = "0.1.0"
+description = "ABM+BDI+LLM simulation for AI shock and youth marriage/fertility patterns"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy",
+  "pandas",
+  "pydantic",
+  "matplotlib",
+  "openai",
+  "python-dotenv",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,4 @@
+year,age,education,marital_status,parity,share
+2020,25,mid,married,0,0.3
+2020,25,mid,married,1,0.45
+2020,25,mid,married,2,0.25
