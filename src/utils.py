@@ -9,7 +9,11 @@ from typing import Any
 
 def clamp01(x: float) -> float:
     """Clamp numeric value to [0, 1]."""
-    return max(0.0, min(1.0, float(x)))
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    return x
 
 
 def sigmoid(x: float) -> float:

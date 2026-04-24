@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,6 +36,8 @@ class DeepSeekClient:
     fallback_count: int = 0
     success_count: int = 0
     cache: dict[str, tuple[int, dict[str, Any]]] = field(default_factory=dict)
+    # Thread-safe lock for concurrent LLM calls; excluded from comparison/repr
+    _lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         self.api_key = self.api_key or os.getenv("DEEPSEEK_API_KEY")
@@ -72,7 +75,8 @@ class DeepSeekClient:
         return data
 
     def fallback_decision(self, agent: YouthAgent) -> dict[str, Any]:
-        self.fallback_count += 1
+        with self._lock:
+            self.fallback_count += 1
         return {
             "belief_adjustments": {
                 "employment_security": clamp01(1 - agent.employment_stability_pressure),
@@ -94,19 +98,33 @@ class DeepSeekClient:
         }
 
     def call(self, agent: YouthAgent, context: dict[str, Any], tick: int) -> dict[str, Any]:
-        key_payload = {"a": agent.id, "tbin": tick // max(1, self.refresh_interval), "i": agent.current_intention, "m1": round(agent.employment_stability_pressure, 2), "m2": round(agent.career_expectation_uncertainty, 2), "m3": round(agent.relationship_time_compression, 2)}
+        key_payload = {
+            "a": agent.id,
+            "tbin": tick // max(1, self.refresh_interval),
+            "i": agent.current_intention,
+            "m1": round(agent.employment_stability_pressure, 2),
+            "m2": round(agent.career_expectation_uncertainty, 2),
+            "m3": round(agent.relationship_time_compression, 2),
+        }
         cache_key = stable_hash(key_payload)
-        if cache_key in self.cache:
-            self.cache_hit_count += 1
-            return self.cache[cache_key][1]
+
+        # Fast cache check — if hit, return immediately without API call
+        with self._lock:
+            if cache_key in self.cache:
+                self.cache_hit_count += 1
+                return self.cache[cache_key][1]
+
         if not self.client:
             decision = self.fallback_decision(agent)
-            self.cache[cache_key] = (tick, decision)
+            with self._lock:
+                self.cache[cache_key] = (tick, decision)
             return decision
+
         prompt = self.build_prompt(agent, context)
-        for _ in range(3):
+        for attempt in range(3):
             try:
-                self.call_count += 1
+                with self._lock:
+                    self.call_count += 1
                 response = self.client.chat.completions.create(
                     model=self.model,
                     temperature=self.temperature,
@@ -115,14 +133,18 @@ class DeepSeekClient:
                 )
                 content = response.choices[0].message.content or "{}"
                 parsed = self.parse_response(content)
-                self.success_count += 1
-                self.cache[cache_key] = (tick, parsed)
+                with self._lock:
+                    self.success_count += 1
+                    self.cache[cache_key] = (tick, parsed)
                 return parsed
             except Exception as exc:  # noqa: BLE001
                 logger.warning("LLM call failed, retrying: %s", exc)
-                time.sleep(0.5)
+                if attempt < 2:
+                    time.sleep(0.5)
+
         decision = self.fallback_decision(agent)
-        self.cache[cache_key] = (tick, decision)
+        with self._lock:
+            self.cache[cache_key] = (tick, decision)
         return decision
 
     @property
